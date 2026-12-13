@@ -171,7 +171,7 @@ async def oauth_protected_resource(request):
 
 async def oauth_server_metadata(request):
     base=public_base(request)
-    return JSONResponse({'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','registration_endpoint':base+'/oauth/register','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'code_challenge_methods_supported':['S256'],'token_endpoint_auth_methods_supported':['none'],'scopes_supported':['bridge','offline_access'],'client_id_metadata_document_supported':False},headers={'Cache-Control':'no-store'})
+    return JSONResponse({'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','registration_endpoint':base+'/oauth/register','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'code_challenge_methods_supported':['S256'],'token_endpoint_auth_methods_supported':['none'],'scopes_supported':['bridge','offline_access'],'client_id_metadata_document_supported':False,'authorization_response_iss_parameter_supported':True},headers={'Cache-Control':'no-store'})
 
 async def oauth_register(request):
     try: body=json.loads(await request.body())
@@ -234,7 +234,7 @@ async def oauth_authorize(request):
     with db() as c:
         _oauth_tables(c)
         c.execute('INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,0)',(_hash(code),p['client_id'],p['redirect_uri'],p['code_challenge'],scope,p['resource'] or None,time.time()+600))
-    q={'code':code}
+    q={'code':code,'iss':public_base(request)}
     if p['state']: q['state']=p['state']
     return RedirectResponse(p['redirect_uri']+('?' if '?' not in p['redirect_uri'] else '&')+urlencode(q),status_code=302,headers={'Cache-Control':'no-store'})
 
