@@ -136,5 +136,5 @@ async def endpoint(request:Request):
     else: return rpc_error(id,-32601,'Method not found')
     return JSONResponse({'jsonrpc':'2.0','id':id,'result':result},headers={'Cache-Control':'no-store'})
 
-async def health(request): return JSONResponse({'service':'hao-muse-bridge','status':'alive'})
-app=Starlette(routes=[Route('/mcp',endpoint,methods=['POST','GET','DELETE']),Route('/health',health)])
+async def health(request): return JSONResponse({'service':'hao-muse-bridge','status':'ok','version':'0.1.0','mcp':'/mcp (authorization required)'})
+app=Starlette(routes=[Route('/mcp',endpoint,methods=['POST','GET','DELETE']),Route('/health',health),Route('/',health)])
