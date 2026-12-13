@@ -108,8 +108,8 @@ async def endpoint(request:Request):
     origin=request.headers.get('origin')
     allowed=os.environ.get('BRIDGE_ALLOWED_ORIGIN','')
     if origin and origin!=allowed: return Response(status_code=403)
-    role=token_role(request)
-    if role is None: return Response(status_code=401,headers={'WWW-Authenticate':'Bearer'})
+    role=token_role(request) or oauth_token_role(request)
+    if role is None: return Response(status_code=401,headers={'WWW-Authenticate':f'Bearer resource_metadata="{public_base(request)}/.well-known/oauth-protected-resource"'})
     if request.method!='POST': return Response(status_code=405,headers={'Allow':'POST'})
     if 'application/json' not in request.headers.get('content-type','').lower(): return Response(status_code=415)
     data=bytearray()
@@ -138,3 +138,141 @@ async def endpoint(request:Request):
 
 async def health(request): return JSONResponse({'service':'hao-muse-bridge','status':'ok','version':'0.1.0','mcp':'/mcp (authorization required)'})
 app=Starlette(routes=[Route('/mcp',endpoint,methods=['POST','GET','DELETE']),Route('/health',health),Route('/',health)])
+
+# ---- OAuth 2.1 (single-owner) for ChatGPT custom MCP plugin ----
+import hashlib, base64
+from urllib.parse import urlencode
+from starlette.responses import HTMLResponse, RedirectResponse
+
+def public_base(request):
+    return os.environ.get('BRIDGE_PUBLIC_URL','').rstrip('/') or str(request.base_url).rstrip('/')
+
+def _hash(v): return hashlib.sha256(v.encode()).hexdigest()
+
+def _oauth_tables(c):
+    c.execute('CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL, client_name TEXT, created TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT, expires REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0)')
+    c.execute('CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT, expires REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)')
+
+def oauth_token_role(request):
+    a=request.headers.get('authorization','')
+    if not a.startswith('Bearer '): return None
+    try:
+        with db() as c:
+            _oauth_tables(c)
+            r=c.execute("SELECT * FROM oauth_tokens WHERE token_hash=? AND kind='access' AND revoked=0",(_hash(a[7:]),)).fetchone()
+            if r and r['expires']>time.time(): return 'chatgpt'
+    except sqlite3.Error: pass
+    return None
+
+async def oauth_protected_resource(request):
+    base=public_base(request)
+    return JSONResponse({'resource':base+'/mcp','authorization_servers':[base],'scopes_supported':['bridge'],'bearer_methods_supported':['header']},headers={'Cache-Control':'no-store'})
+
+async def oauth_server_metadata(request):
+    base=public_base(request)
+    return JSONResponse({'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','registration_endpoint':base+'/oauth/register','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'code_challenge_methods_supported':['S256'],'token_endpoint_auth_methods_supported':['none'],'scopes_supported':['bridge','offline_access'],'client_id_metadata_document_supported':False},headers={'Cache-Control':'no-store'})
+
+async def oauth_register(request):
+    try: body=json.loads(await request.body())
+    except (ValueError,UnicodeError): return JSONResponse({'error':'invalid_client_metadata'},status_code=400)
+    uris=body.get('redirect_uris')
+    if not isinstance(uris,list) or not uris or not all(isinstance(u,str) and u.startswith('https://') for u in uris):
+        return JSONResponse({'error':'invalid_redirect_uri'},status_code=400)
+    cid='hao-'+secrets.token_urlsafe(24)
+    with db() as c:
+        _oauth_tables(c)
+        c.execute('INSERT INTO oauth_clients VALUES (?,?,?,?)',(cid,json.dumps(uris),str(body.get('client_name',''))[:200],now()))
+    return JSONResponse({'client_id':cid,'client_id_issued_at':int(time.time()),'redirect_uris':uris,'grant_types':['authorization_code','refresh_token'],'response_types':['code'],'token_endpoint_auth_method':'none','scope':'bridge offline_access'},status_code=201,headers={'Cache-Control':'no-store'})
+
+_login_fails={}
+def _login_page(params,error=''):
+    fields=''.join(f'<input type="hidden" name="{k}" value="{v}">' for k,v in params.items())
+    err=f'<p style="color:#c00">{error}</p>' if error else ''
+    return HTMLResponse(f'''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HAO Muse Bridge 授權</title></head>
+<body style="font-family:sans-serif;max-width:420px;margin:60px auto;padding:0 20px">
+<h2>HAO Muse Bridge</h2><p>ChatGPT 要求存取你的 Bridge。輸入擁有者通行碼以授權。</p>{err}
+<form method="post" action="/oauth/authorize">{fields}
+<input type="password" name="passphrase" autocomplete="current-password" placeholder="擁有者通行碼" style="width:100%;padding:12px;font-size:16px;box-sizing:border-box">
+<button type="submit" style="width:100%;padding:12px;margin-top:12px;font-size:16px">授權 ChatGPT</button></form></body></html>''',headers={'Cache-Control':'no-store'})
+
+def _authorize_params(q):
+    return {k:q.get(k,'') for k in ('client_id','redirect_uri','response_type','code_challenge','code_challenge_method','state','scope','resource')}
+
+def _validate_authorize(p):
+    if p['response_type']!='code': return 'unsupported_response_type'
+    if p['code_challenge_method']!='S256' or not p['code_challenge']: return 'invalid_request'
+    with db() as c:
+        _oauth_tables(c)
+        cl=c.execute('SELECT * FROM oauth_clients WHERE client_id=?',(p['client_id'],)).fetchone()
+    if not cl: return 'invalid_client'
+    if p['redirect_uri'] not in json.loads(cl['redirect_uris']): return 'invalid_redirect_uri'
+    return None
+
+async def oauth_authorize(request):
+    if request.method=='GET':
+        p=_authorize_params(request.query_params)
+        err=_validate_authorize(p)
+        if err: return JSONResponse({'error':err},status_code=400)
+        return _login_page(p)
+    form=await request.form()
+    p=_authorize_params(form)
+    err=_validate_authorize(p)
+    if err: return JSONResponse({'error':err},status_code=400)
+    ip=request.client.host if request.client else '?'
+    fails=_login_fails.get(ip,(0,0))
+    if fails[0]>=5 and time.time()-fails[1]<900:
+        return _login_page(p,'嘗試次數過多，請 15 分鐘後再試。')
+    expected=os.environ.get('BRIDGE_OWNER_PASSPHRASE','')
+    given=str(form.get('passphrase',''))
+    if len(expected)<16 or not hmac.compare_digest(given.encode(),expected.encode()):
+        _login_fails[ip]=(fails[0]+1,time.time())
+        return _login_page(p,'通行碼錯誤。')
+    _login_fails.pop(ip,None)
+    code=secrets.token_urlsafe(48)
+    scope=p['scope'] or 'bridge'
+    with db() as c:
+        _oauth_tables(c)
+        c.execute('INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,0)',(_hash(code),p['client_id'],p['redirect_uri'],p['code_challenge'],scope,p['resource'] or None,time.time()+600))
+    q={'code':code}
+    if p['state']: q['state']=p['state']
+    return RedirectResponse(p['redirect_uri']+('?' if '?' not in p['redirect_uri'] else '&')+urlencode(q),status_code=302,headers={'Cache-Control':'no-store'})
+
+def _issue_tokens(c,client_id,scope,resource):
+    access=secrets.token_urlsafe(48); refresh=secrets.token_urlsafe(48)
+    c.execute('INSERT INTO oauth_tokens VALUES (?,?,?,?,?,?,0)',(_hash(access),'access',client_id,scope,resource,time.time()+3600))
+    c.execute('INSERT INTO oauth_tokens VALUES (?,?,?,?,?,?,0)',(_hash(refresh),'refresh',client_id,scope,resource,time.time()+2592000))
+    return {'access_token':access,'token_type':'Bearer','expires_in':3600,'refresh_token':refresh,'scope':scope}
+
+async def oauth_token(request):
+    form=await request.form()
+    grant=str(form.get('grant_type',''))
+    def bad(e): return JSONResponse({'error':e},status_code=400,headers={'Cache-Control':'no-store'})
+    with db() as c:
+        _oauth_tables(c)
+        c.execute('BEGIN IMMEDIATE')
+        if grant=='authorization_code':
+            code=str(form.get('code','')); verifier=str(form.get('code_verifier',''))
+            r=c.execute('SELECT * FROM oauth_codes WHERE code_hash=?',(_hash(code),)).fetchone()
+            if not r or r['used'] or r['expires']<time.time(): return bad('invalid_grant')
+            if str(form.get('client_id',''))!=r['client_id'] or str(form.get('redirect_uri',''))!=r['redirect_uri']: return bad('invalid_grant')
+            digest=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
+            if not hmac.compare_digest(digest,r['code_challenge']): return bad('invalid_grant')
+            c.execute('UPDATE oauth_codes SET used=1 WHERE code_hash=?',(_hash(code),))
+            return JSONResponse(_issue_tokens(c,r['client_id'],r['scope'],r['resource']),headers={'Cache-Control':'no-store'})
+        if grant=='refresh_token':
+            rt=str(form.get('refresh_token',''))
+            r=c.execute("SELECT * FROM oauth_tokens WHERE token_hash=? AND kind='refresh' AND revoked=0",(_hash(rt),)).fetchone()
+            if not r or r['expires']<time.time(): return bad('invalid_grant')
+            if str(form.get('client_id','')) not in ('',r['client_id']): return bad('invalid_grant')
+            c.execute('UPDATE oauth_tokens SET revoked=1 WHERE token_hash=?',(_hash(rt),))
+            return JSONResponse(_issue_tokens(c,r['client_id'],r['scope'],r['resource']),headers={'Cache-Control':'no-store'})
+    return bad('unsupported_grant_type')
+
+app.routes.extend([
+    Route('/.well-known/oauth-protected-resource',oauth_protected_resource),
+    Route('/.well-known/oauth-authorization-server',oauth_server_metadata),
+    Route('/oauth/register',oauth_register,methods=['POST']),
+    Route('/oauth/authorize',oauth_authorize,methods=['GET','POST']),
+    Route('/oauth/token',oauth_token,methods=['POST']),
+])
