@@ -276,3 +276,104 @@ app.routes.extend([
     Route('/oauth/authorize',oauth_authorize,methods=['GET','POST']),
     Route('/oauth/token',oauth_token,methods=['POST']),
 ])
+
+# ---- Stateless signed OAuth artifacts (survive redeploys; DB is ephemeral) ----
+def _signing_key():
+    seed=os.environ.get('BRIDGE_OWNER_PASSPHRASE','')+os.environ.get('BRIDGE_MUSE_TOKEN','')
+    return hashlib.sha256(seed.encode()).digest()
+def _b64e(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+def _b64d(s): return base64.urlsafe_b64decode(s+'='*(-len(s)%4))
+def _sign(payload):
+    body=_b64e(json.dumps(payload,separators=(',',':')).encode())
+    sig=_b64e(hmac.new(_signing_key(),body.encode(),hashlib.sha256).digest())
+    return body+'.'+sig
+def _verify(token):
+    try:
+        body,sig=token.rsplit('.',1)
+        expect=_b64e(hmac.new(_signing_key(),body.encode(),hashlib.sha256).digest())
+        if not hmac.compare_digest(sig,expect): return None
+        payload=json.loads(_b64d(body))
+        if payload.get('exp',0)<time.time(): return None
+        return payload
+    except Exception: return None
+
+_orig_register=oauth_register
+async def oauth_register(request):  # noqa: F811 - stateless override
+    try: body=json.loads(await request.body())
+    except (ValueError,UnicodeError): return JSONResponse({'error':'invalid_client_metadata'},status_code=400)
+    uris=body.get('redirect_uris')
+    if not isinstance(uris,list) or not uris or not all(isinstance(u,str) and u.startswith('https://') for u in uris):
+        return JSONResponse({'error':'invalid_redirect_uri'},status_code=400)
+    cid=_sign({'uris':uris,'name':str(body.get('client_name',''))[:100],'exp':time.time()+31536000})
+    return JSONResponse({'client_id':cid,'client_id_issued_at':int(time.time()),'redirect_uris':uris,'grant_types':['authorization_code','refresh_token'],'response_types':['code'],'token_endpoint_auth_method':'none','scope':'bridge offline_access'},status_code=201,headers={'Cache-Control':'no-store'})
+
+def _validate_authorize(p):  # noqa: F811 - stateless override
+    if p['response_type']!='code': return 'unsupported_response_type'
+    if p['code_challenge_method']!='S256' or not p['code_challenge']: return 'invalid_request'
+    cl=_verify(p['client_id'])
+    if not cl or 'uris' not in cl: return 'invalid_client'
+    if p['redirect_uri'] not in cl['uris']: return 'invalid_redirect_uri'
+    return None
+
+async def oauth_authorize(request):  # noqa: F811 - stateless override
+    if request.method=='GET':
+        p=_authorize_params(request.query_params)
+        err=_validate_authorize(p)
+        if err: return JSONResponse({'error':err},status_code=400)
+        return _login_page(p)
+    form=await request.form()
+    p=_authorize_params(form)
+    err=_validate_authorize(p)
+    if err: return JSONResponse({'error':err},status_code=400)
+    ip=request.client.host if request.client else '?'
+    fails=_login_fails.get(ip,(0,0))
+    if fails[0]>=5 and time.time()-fails[1]<900:
+        return _login_page(p,'嘗試次數過多，請 15 分鐘後再試。')
+    expected=os.environ.get('BRIDGE_OWNER_PASSPHRASE','')
+    given=str(form.get('passphrase',''))
+    if len(expected)<16 or not hmac.compare_digest(given.encode(),expected.encode()):
+        _login_fails[ip]=(fails[0]+1,time.time())
+        return _login_page(p,'通行碼錯誤。')
+    _login_fails.pop(ip,None)
+    code=_sign({'cid':p['client_id'],'ru':p['redirect_uri'],'cc':p['code_challenge'],'scope':p['scope'] or 'bridge','res':p['resource'] or None,'exp':time.time()+300,'jti':secrets.token_urlsafe(12)})
+    q={'code':code,'iss':public_base(request)}
+    if p['state']: q['state']=p['state']
+    return RedirectResponse(p['redirect_uri']+('?' if '?' not in p['redirect_uri'] else '&')+urlencode(q),status_code=302,headers={'Cache-Control':'no-store'})
+
+def _issue_signed(scope):
+    access=_sign({'kind':'access','role':'chatgpt','scope':scope,'exp':time.time()+3600})
+    refresh=_sign({'kind':'refresh','role':'chatgpt','scope':scope,'exp':time.time()+2592000,'jti':secrets.token_urlsafe(12)})
+    return {'access_token':access,'token_type':'Bearer','expires_in':3600,'refresh_token':refresh,'scope':scope}
+
+async def oauth_token(request):  # noqa: F811 - stateless override
+    form=await request.form()
+    grant=str(form.get('grant_type',''))
+    def bad(e): return JSONResponse({'error':e},status_code=400,headers={'Cache-Control':'no-store'})
+    if grant=='authorization_code':
+        payload=_verify(str(form.get('code','')))
+        if not payload or 'cc' not in payload: return bad('invalid_grant')
+        if str(form.get('client_id',''))!=payload['cid'] or str(form.get('redirect_uri',''))!=payload['ru']: return bad('invalid_grant')
+        verifier=str(form.get('code_verifier',''))
+        digest=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
+        if not hmac.compare_digest(digest,payload['cc']): return bad('invalid_grant')
+        return JSONResponse(_issue_signed(payload['scope']),headers={'Cache-Control':'no-store'})
+    if grant=='refresh_token':
+        payload=_verify(str(form.get('refresh_token','')))
+        if not payload or payload.get('kind')!='refresh': return bad('invalid_grant')
+        return JSONResponse(_issue_signed(payload['scope']),headers={'Cache-Control':'no-store'})
+    return bad('unsupported_grant_type')
+
+def oauth_token_role(request):  # noqa: F811 - stateless override
+    a=request.headers.get('authorization','')
+    if not a.startswith('Bearer '): return None
+    payload=_verify(a[7:])
+    if payload and payload.get('kind')=='access': return 'chatgpt'
+    return None
+
+# Rebind routes to stateless handlers (rebuild Route objects)
+app.routes[:]=[r for r in app.routes if r.path not in ('/oauth/register','/oauth/authorize','/oauth/token')]
+app.routes.extend([
+    Route('/oauth/register',oauth_register,methods=['POST']),
+    Route('/oauth/authorize',oauth_authorize,methods=['GET','POST']),
+    Route('/oauth/token',oauth_token,methods=['POST']),
+])
